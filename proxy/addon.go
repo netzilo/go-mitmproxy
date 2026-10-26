@@ -171,7 +171,7 @@ func (addon *LogAddon) WebSocketEnd(f *Flow) {
 	log.Infof("%v WebSocket END %s - %d messages\n",
 		f.ConnContext.ClientConn.Conn.RemoteAddr(),
 		f.Request.URL.String(),
-		len(f.WebScoket.Messages))
+		f.WebScoket.Count)
 }
 
 // SSEStart 记录 SSE 流开始

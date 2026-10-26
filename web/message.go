@@ -136,13 +136,13 @@ func newMessageFlow(mType messageType, f *proxy.Flow) (*messageFlow, error) {
 		m := make(map[string]interface{})
 		m["connId"] = f.ConnContext.Id().String()
 		m["message"] = lastMsg
-		m["msgIndex"] = len(f.WebScoket.Messages) - 1
+		m["msgIndex"] = f.WebScoket.Count - 1
 		content, err = json.Marshal(m)
 	case messageTypeWebSocketEnd:
 		m := make(map[string]interface{})
 		m["connId"] = f.ConnContext.Id().String()
 		if f.WebScoket != nil {
-			m["messageCount"] = len(f.WebScoket.Messages)
+			m["messageCount"] = f.WebScoket.Count
 		}
 		content, err = json.Marshal(m)
 	case messageTypeSSEStart:

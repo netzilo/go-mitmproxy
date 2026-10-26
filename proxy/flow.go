@@ -150,6 +150,14 @@ type WebSocketMessage struct {
 	Content    []byte
 	FromClient bool
 	Timestamp  time.Time
+
+	// Frames, when an addon sets it, are the messages relayed in place of
+	// Content, in order and of the message's type; an empty non-nil slice
+	// relays nothing. nil relays Content (nil Content: nothing).
+	Frames [][]byte
+	// Reply are messages sent back to the side this message came from,
+	// before anything is relayed (a refusal the sender reads).
+	Reply [][]byte
 }
 
 func (m *WebSocketMessage) MarshalJSON() ([]byte, error) {
@@ -177,35 +185,66 @@ func newWebSocketMessage(msgType int, content []byte, fromClient bool) *WebSocke
 }
 
 type WebSocketData struct {
-	Messages   []*WebSocketMessage
+	// Messages holds the last message only: a socket lives as long as its
+	// client, and keeping every message kept every conversation it carried.
+	Messages []*WebSocketMessage
+	// Count is how many messages the socket carried.
+	Count int
 	// CurrentMsg is the message that triggered the current WebSocketMessage callback.
-	// Set by DispatchMessage under the lock before calling addons; read by addons
-	// directly (no lock needed — DispatchMessage holds it for the duration).
+	// Set by the relay under the lock before calling addons; read by addons
+	// directly (no lock needed — the relay holds it for the duration).
 	CurrentMsg *WebSocketMessage
+
+	// closeCode and closeReason are an addon's request to end the socket
+	// once the current message's frames are relayed (Close).
+	closeCode   int
+	closeReason string
 
 	mu sync.Mutex
 }
 
 func newWebSocketData() *WebSocketData {
 	return &WebSocketData{
-		Messages: make([]*WebSocketMessage, 0),
+		Messages: make([]*WebSocketMessage, 0, 1),
 	}
 }
 
-// DispatchMessage appends the message, sets CurrentMsg, calls dispatch under
-// the lock, then returns CurrentMsg.Content. Addons may modify CurrentMsg.Content
-// during dispatch (e.g. for redaction); the caller should relay the returned
-// content rather than the original to propagate those modifications.
-// The lock is held for the duration of dispatch — addons must NOT acquire it.
-// defer guarantees the unlock even on panic.
-func (wsData *WebSocketData) DispatchMessage(msgType int, content []byte, fromClient bool, dispatch func()) []byte {
+// Close asks the proxy to end the socket on both sides with code and
+// reason once the current message's frames and replies are sent. Call it
+// from WebSocketMessage only (the dispatch lock is held).
+func (wsData *WebSocketData) Close(code int, reason string) {
+	wsData.closeCode, wsData.closeReason = code, reason
+}
+
+// wsDispatch is what one dispatched message turned into.
+type wsDispatch struct {
+	relay       [][]byte // relayed onward, in order
+	reply       [][]byte // sent back to the sender
+	closeCode   int      // non-zero: end the socket after sending
+	closeReason string
+}
+
+// dispatch records the message, runs the addons on it under the lock and
+// returns what to send: the addons' frames (or the content they left),
+// their replies, and whether to end the socket. The lock is held for the
+// duration of dispatch — addons must NOT acquire it; defer guarantees the
+// unlock even on panic.
+func (wsData *WebSocketData) dispatch(msgType int, content []byte, fromClient bool, run func()) wsDispatch {
 	msg := newWebSocketMessage(msgType, content, fromClient)
 	wsData.mu.Lock()
 	defer wsData.mu.Unlock()
-	wsData.Messages = append(wsData.Messages, msg)
+	wsData.Messages = append(wsData.Messages[:0], msg)
+	wsData.Count++
 	wsData.CurrentMsg = msg
-	dispatch()
-	return wsData.CurrentMsg.Content
+	run()
+	d := wsDispatch{reply: msg.Reply, closeCode: wsData.closeCode, closeReason: wsData.closeReason}
+	switch {
+	case msg.Frames != nil:
+		d.relay = msg.Frames
+	case msg.Content != nil:
+		d.relay = [][]byte{msg.Content}
+	}
+	return d
 }
 
 // SSEEvent represents a single Server-Sent Event

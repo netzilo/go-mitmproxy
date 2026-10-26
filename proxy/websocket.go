@@ -3,9 +3,13 @@ package proxy
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	log "github.com/sirupsen/logrus"
@@ -126,94 +130,133 @@ func (h *webSocketHandler) handle(serverConn, clientConn net.Conn, f *Flow) erro
 	return h.forwardMessages(clientWS, serverWS, f)
 }
 
-// forwardMessages 双向转发 WebSocket 消息
+// forwardMessages relays messages both ways until either side ends. Each
+// message goes through the addons, which may rewrite it into several
+// frames, reply to its sender, or end the socket. When one direction
+// ends, both connections are closed and the other direction is waited
+// for, so WebSocketEnd runs after the last message the addons saw.
 func (h *webSocketHandler) forwardMessages(clientWS, serverWS *websocket.Conn, f *Flow) error {
-	defer func() {
-		for _, addon := range h.proxy.Addons {
-			addon.WebSocketEnd(f)
-		}
-	}()
-
+	client, server := &wsConn{Conn: clientWS, client: true}, &wsConn{Conn: serverWS}
 	errChan := make(chan error, 2)
-
-	// 客户端 -> 服务器
-	go func() {
-		defer func() {
-			// 优雅关闭服务器连接
-			serverWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			serverWS.Close()
-		}()
-
-		for {
-			msgType, msg, err := clientWS.ReadMessage()
-			if err != nil {
-				// 判断是否是正常的关闭
-				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-					errChan <- nil // 正常关闭，不返回错误
-					return
-				}
-				errChan <- err
-				return
-			}
-
-			relay := f.WebScoket.DispatchMessage(msgType, msg, true, func() {
-				for _, addon := range h.proxy.Addons {
-					addon.WebSocketMessage(f)
-				}
-			})
-			if relay == nil {
-				continue // addon set content to nil — frame blocked
-			}
-
-			if err := serverWS.WriteMessage(msgType, relay); err != nil {
-				log.Errorf("Client -> Server: Write error: %v", err)
-				errChan <- err
-				return
-			}
-		}
-	}()
-
-	// 服务器 -> 客户端
-	go func() {
-		defer func() {
-			// 优雅关闭客户端连接
-			clientWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			clientWS.Close()
-		}()
-
-		for {
-			msgType, msg, err := serverWS.ReadMessage()
-			if err != nil {
-				// 判断是否是正常的关闭
-				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-					errChan <- nil // 正常关闭，不返回错误
-					return
-				}
-				errChan <- err
-				return
-			}
-
-			relay := f.WebScoket.DispatchMessage(msgType, msg, false, func() {
-				for _, addon := range h.proxy.Addons {
-					addon.WebSocketMessage(f)
-				}
-			})
-			if relay == nil {
-				continue // addon set content to nil — frame blocked
-			}
-
-			if err := clientWS.WriteMessage(msgType, relay); err != nil {
-				log.Errorf("Server -> Client: Write error: %v", err)
-				errChan <- err
-				return
-			}
-		}
-	}()
+	go h.relay(f, client, server, true, errChan)
+	go h.relay(f, server, client, false, errChan)
 
 	// 等待任一方向出错或关闭
 	err := <-errChan
-	// 如果是正常关闭（nil），返回 nil
+	client.Close()
+	server.Close()
+	<-errChan
+	for _, addon := range h.proxy.Addons {
+		addon.WebSocketEnd(f)
+	}
 	return err
+}
+
+// relay reads from's messages and sends what the addons make of them: the
+// replies back to from, the frames on to. When from ends, to is closed
+// before the end is reported, so the close frame is out before the
+// handler tears the connections down. An addon's end sends both sides
+// their close frame (the client with the addon's reason) before either
+// connection is closed.
+func (h *webSocketHandler) relay(f *Flow, from, to *wsConn, fromClient bool, errChan chan<- error) {
+	code, reason := websocket.CloseNormalClosure, ""
+	ended := false // an addon ended the socket
+	var result error
+	defer func() {
+		if ended {
+			// Both sides are told before either connection goes: closing
+			// one side's connection takes the other's with it.
+			from.sendClose(code, reason)
+			to.sendClose(code, reason)
+			from.Close()
+		} else {
+			to.sendClose(code, reason)
+		}
+		to.Close()
+		errChan <- result
+	}()
+	dir := "Server -> Client"
+	if fromClient {
+		dir = "Client -> Server"
+	}
+	for {
+		msgType, msg, err := from.ReadMessage()
+		if err != nil {
+			// A normal close, or our own close of this side (the other
+			// direction ended the socket), is no error.
+			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) && !errors.Is(err, net.ErrClosed) {
+				result = err
+			}
+			return
+		}
+		d := f.WebScoket.dispatch(msgType, msg, fromClient, func() {
+			for _, addon := range h.proxy.Addons {
+				addon.WebSocketMessage(f)
+			}
+		})
+		if err := from.write(msgType, d.reply); err != nil {
+			log.Errorf("%s: reply write error: %v", dir, err)
+			result = err
+			return
+		}
+		if err := to.write(msgType, d.relay); err != nil {
+			log.Errorf("%s: Write error: %v", dir, err)
+			result = err
+			return
+		}
+		if d.closeCode != 0 {
+			code, reason, ended = d.closeCode, d.closeReason, true
+			return
+		}
+	}
+}
+
+// wsConn is one side of a relayed socket. Both relay directions write to
+// it (the other side's messages, replies to its own), so writes are
+// serialized.
+type wsConn struct {
+	*websocket.Conn
+	// client says this is the client's side: only it is told why an addon
+	// ended the socket.
+	client bool
+	mu     sync.Mutex
+}
+
+// write sends frames as messages of msgType, in order.
+func (c *wsConn) write(msgType int, frames [][]byte) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, fr := range frames {
+		if err := c.WriteMessage(msgType, fr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxCloseReason is the longest reason a close frame carries (RFC 6455:
+// a control payload is at most 125 bytes, two of them the code).
+const maxCloseReason = 123
+
+// sendClose sends this side a close frame of code and reason; the
+// server's side is closed normally, without the reason (it may say what
+// an addon judged of the client's messages). It does not wait for a write
+// in progress: gorilla sends control frames concurrently with writers,
+// bounded by the deadline.
+func (c *wsConn) sendClose(code int, reason string) {
+	if !c.client {
+		code, reason = websocket.CloseNormalClosure, ""
+	}
+	if len(reason) > maxCloseReason {
+		reason = reason[:maxCloseReason]
+		for !utf8.ValidString(reason) {
+			reason = reason[:len(reason)-1]
+		}
+	}
+	c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second)) //nolint:errcheck
 }
 
 func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request) error {
